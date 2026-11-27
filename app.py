@@ -254,6 +254,9 @@ class YoloTFLiteRunner:
         self.interpreter = None
         self.input_details = None
         self.output_details = None
+        self.input_layout = None
+        self.input_height = None
+        self.input_width = None
 
     def load(self, model_name):
         model_path = (MODEL_DIR / model_name).resolve()
@@ -261,15 +264,32 @@ class YoloTFLiteRunner:
             raise ValueError("invalid model path")
         if not model_path.exists():
             raise FileNotFoundError(str(model_path))
-        if tf is not None:
-            self.interpreter = tf.lite.Interpreter(model_path=str(model_path))
-        elif Interpreter is not None:
+        # Prefer the lightweight runtime used by the Docker image. In local
+        # environments TensorFlow may also be installed, but its XNNPACK
+        # delegate can reject otherwise valid FP16 TFLite graphs.
+        if Interpreter is not None:
             self.interpreter = Interpreter(model_path=str(model_path))
+        elif tf is not None:
+            self.interpreter = tf.lite.Interpreter(model_path=str(model_path))
         else:
             raise RuntimeError("tensorflow or tflite_runtime is required")
         self.interpreter.allocate_tensors()
         self.input_details = self.interpreter.get_input_details()
         self.output_details = self.interpreter.get_output_details()
+        if len(self.input_details) != 1 or len(self.output_details) != 1:
+            raise RuntimeError("YOLO TFLite model must have exactly one input and one output tensor")
+
+        input_shape = tuple(int(value) for value in self.input_details[0]["shape"])
+        if len(input_shape) != 4 or input_shape[0] != 1:
+            raise RuntimeError(f"unsupported YOLO input shape {input_shape}")
+        if input_shape[-1] == 3 and input_shape[1] != 3:
+            self.input_layout = "NHWC"
+            self.input_height, self.input_width = input_shape[1], input_shape[2]
+        elif input_shape[1] == 3 and input_shape[-1] != 3:
+            self.input_layout = "NCHW"
+            self.input_height, self.input_width = input_shape[2], input_shape[3]
+        else:
+            raise RuntimeError(f"cannot determine YOLO input layout from shape {input_shape}")
         self.model_name = model_name
 
     def infer(self, frame, conf_threshold):
@@ -278,12 +298,14 @@ class YoloTFLiteRunner:
         frame_h, frame_w = frame.shape[:2]
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         input_info = self.input_details[0]
-        _, in_h, in_w, _ = input_info["shape"]
-        resized = cv2.resize(rgb, (int(in_w), int(in_h)))
+        resized = cv2.resize(rgb, (int(self.input_width), int(self.input_height)))
         if input_info["dtype"] == np.uint8:
-            input_data = np.expand_dims(resized.astype(np.uint8), axis=0)
+            input_data = resized.astype(np.uint8)
         else:
-            input_data = np.expand_dims(resized.astype(np.float32) / 255.0, axis=0)
+            input_data = resized.astype(np.float32) / 255.0
+        if self.input_layout == "NCHW":
+            input_data = np.transpose(input_data, (2, 0, 1))
+        input_data = np.expand_dims(input_data, axis=0)
 
         self.interpreter.set_tensor(input_info["index"], input_data)
         self.interpreter.invoke()
@@ -291,9 +313,19 @@ class YoloTFLiteRunner:
         return self._postprocess(raw, frame_w, frame_h, conf_threshold)
 
     def _postprocess(self, raw_output, frame_w, frame_h, conf_threshold):
-        output = np.squeeze(raw_output)
+        output = np.asarray(raw_output)
+        if output.ndim == 3 and output.shape[0] == 1:
+            output = output[0]
         if output.ndim != 2:
             return []
+
+        # YOLO26 end-to-end output is usually [1, 300, 6], but some
+        # converters emit the equivalent [1, 6, 300] layout. Each row is
+        # [x1, y1, x2, y2, confidence, class_id] and already has NMS applied.
+        end2end = output if output.shape[1] == 6 else output.T if output.shape[0] == 6 else None
+        if end2end is not None and end2end.shape[0] <= TOP_K and self._looks_like_end2end(end2end):
+            return self._postprocess_end2end(end2end, frame_w, frame_h, conf_threshold)
+
         if output.shape[0] < output.shape[1] and output.shape[0] <= 128:
             output = output.T
         if output.shape[1] < 6:
@@ -334,6 +366,64 @@ class YoloTFLiteRunner:
                 "class_name": CLASS_NAMES[class_ids[i]] if class_ids[i] < len(CLASS_NAMES) else f"class_{class_ids[i]}",
             }
             for i in keep
+        ]
+
+    @staticmethod
+    def _looks_like_end2end(rows):
+        if rows.ndim != 2 or rows.shape[1] != 6 or rows.shape[0] == 0:
+            return False
+        finite = np.all(np.isfinite(rows), axis=1)
+        if not np.any(finite):
+            return False
+        candidate = rows[finite]
+        confidence = candidate[:, 4]
+        class_ids = candidate[:, 5]
+        coords = candidate[:, :4]
+        integer_classes = np.isclose(class_ids, np.round(class_ids), atol=1e-3)
+        confidence_range = (confidence >= -1e-4) & (confidence <= 1.0001)
+        # Keep this independent of CLASS_NAMES: the detector may use a full
+        # COCO label set even though this dashboard only displays its known
+        # names and later filters to PERSON_CLASS_ID.
+        valid_classes = (class_ids >= 0) & (class_ids < 1000)
+        ordered_boxes = (coords[:, 2] >= coords[:, 0]) & (coords[:, 3] >= coords[:, 1])
+        return bool(
+            np.mean(integer_classes & confidence_range & valid_classes & ordered_boxes) >= 0.8
+        )
+
+    def _postprocess_end2end(self, rows, frame_w, frame_h, conf_threshold):
+        boxes, scores, class_ids = [], [], []
+        for row in rows:
+            if not np.all(np.isfinite(row)):
+                continue
+            confidence = float(row[4])
+            class_id = int(round(float(row[5])))
+            if confidence < conf_threshold or class_id < 0:
+                continue
+            x1, y1, x2, y2 = [float(value) for value in row[:4]]
+            if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5:
+                x1 *= self.input_width
+                x2 *= self.input_width
+                y1 *= self.input_height
+                y2 *= self.input_height
+            x1 = max(0.0, min(float(frame_w - 1), x1 * frame_w / self.input_width))
+            x2 = max(0.0, min(float(frame_w - 1), x2 * frame_w / self.input_width))
+            y1 = max(0.0, min(float(frame_h - 1), y1 * frame_h / self.input_height))
+            y2 = max(0.0, min(float(frame_h - 1), y2 * frame_h / self.input_height))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            boxes.append([x1, y1, x2, y2])
+            scores.append(confidence)
+            class_ids.append(class_id)
+
+        order = np.argsort(scores)[::-1][:TOP_K]
+        return [
+            {
+                "bbox": [int(round(v)) for v in boxes[i]],
+                "conf": round(float(scores[i]), 4),
+                "class_id": int(class_ids[i]),
+                "class_name": CLASS_NAMES[class_ids[i]] if class_ids[i] < len(CLASS_NAMES) else f"class_{class_ids[i]}",
+            }
+            for i in order
         ]
 
 
